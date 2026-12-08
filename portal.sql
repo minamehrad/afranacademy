@@ -1,81 +1,83 @@
--- AFRAN MANAGER — پورتال هنرجو و استاد (با قفل تلاش اشتباه)
--- این فایل را یک بار در Supabase SQL Editor اجرا کنید:
---   Dashboard → SQL Editor → New query → کل این فایل را Paste کنید → Run
--- ورود با «نام کاربری + رمز» است. نام کاربری برای هنرجو شمارهٔ موبایل است (برای کودک شمارهٔ والدین).
--- رمزها در برنامه یکتا ساخته می‌شوند، پس اگر دو هنرجو نام کاربری یکسان داشته باشند (مثلاً دو خواهر/برادر)
--- با رمزشان از هم جدا می‌شوند.
--- بعد از ۵ رمز اشتباه پشت‌سرهم برای یک نام کاربری، ورود ۱۵ دقیقه قفل می‌شود (سمت سرور، قابل دور زدن نیست).
--- جدول docs محافظت‌شده می‌ماند. استاد فقط از راه تابع teacher_mark می‌تواند حضور و غیاب کلاس‌های خودش را ثبت کند.
+-- AFRAN MANAGER — پورتال هنرجو و استاد (نسخهٔ کامل)
+-- هنرجو: کلاس‌ها، استاد، روزها، حضور و غیاب، وضعیت شهریه
+-- استاد: کلاس‌ها، روزها، هنرجوها، ثبت حضور و غیاب
+-- قفل بعد از ۵ تلاش اشتباه (۱۵ دقیقه) · رمز ۶ رقمی
+-- اجرا: Supabase → SQL Editor → New query → کل فایل را Paste کنید → Run (اجرای دوباره بی‌خطر است)
 
 create extension if not exists pgcrypto;
 
 -- ============================================================
--- ۰) شمارندهٔ تلاش‌های اشتباه (برای آدم‌های بیرونی غیرقابل دسترس)
+-- ۰) شمارندهٔ تلاش‌های ناموفق
+--    کلید: 's:<نام کاربری>' برای هنرجو و 't:<نام کاربری>' برای استاد
 -- ============================================================
 create table if not exists portal_attempts (
-  k            text primary key,
+  key          text primary key,
   fails        int not null default 0,
-  last_at      timestamptz not null default now(),
   locked_until timestamptz
 );
-alter table portal_attempts enable row level security;
+alter table portal_attempts enable row level security;   -- بدون policy: فقط توابع داخلی دسترسی دارند
 revoke all on portal_attempts from anon, authenticated;
 
--- پیام قفل را برمی‌گرداند اگر این نام کاربری الان قفل است، وگرنه null
-create or replace function portal_locked(p_key text)
-returns text
+-- ============================================================
+-- ۱) آیا قفل است؟ خروجی: دقیقهٔ باقی‌مانده (۰ = قفل نیست)
+-- ============================================================
+create or replace function portal_is_locked(p_key text)
+returns int
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select coalesce((
+    select ceil(extract(epoch from (locked_until - now())) / 60)::int
+    from portal_attempts
+    where key = p_key and locked_until > now()
+  ), 0);
+$$;
+
+-- ============================================================
+-- ۲) ثبت نتیجهٔ تلاش
+--    موفق   → شمارنده پاک می‌شود
+--    ناموفق → +۱ و در تلاش پنجم قفل ۱۵ دقیقه‌ای
+-- ============================================================
+create or replace function portal_note(p_key text, p_ok boolean)
+returns void
 language plpgsql
 security definer
 set search_path = public
 as $$
 declare
-  lk timestamptz;
-  mins int;
+  cur portal_attempts%rowtype;
 begin
-  select locked_until into lk from portal_attempts where k = p_key;
-  if lk is not null and lk > now() then
-    mins := greatest(1, ceil(extract(epoch from (lk - now())) / 60)::int);
-    return 'تعداد تلاش‌های اشتباه زیاد بود. ' || mins || ' دقیقهٔ دیگر دوباره امتحان کنید.';
+  if p_ok then
+    delete from portal_attempts where key = p_key;
+    return;
   end if;
-  return null;
+
+  select * into cur from portal_attempts where key = p_key for update;
+
+  if not found then
+    insert into portal_attempts (key, fails) values (p_key, 1);
+  elsif cur.locked_until is not null and cur.locked_until <= now() then
+    update portal_attempts set fails = 1, locked_until = null where key = p_key;
+  elsif cur.fails + 1 >= 5 then
+    update portal_attempts set fails = 0, locked_until = now() + interval '15 minutes' where key = p_key;
+  else
+    update portal_attempts set fails = cur.fails + 1 where key = p_key;
+  end if;
 end;
 $$;
 
--- یک تلاش اشتباه ثبت می‌کند؛ اگر همین تلاش باعث قفل شد پیام قفل را برمی‌گرداند
--- (اگر آخرین تلاش بیش از ۱ ساعت پیش بوده، شمارنده از نو شروع می‌شود)
-create or replace function portal_fail(p_key text)
-returns text
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  insert into portal_attempts(k, fails, last_at, locked_until)
-  values (p_key, 1, now(), null)
-  on conflict (k) do update set
-    fails = case
-      when portal_attempts.last_at < now() - interval '1 hour' then 1
-      when portal_attempts.fails + 1 >= 5 then 0
-      else portal_attempts.fails + 1
-    end,
-    locked_until = case
-      when portal_attempts.last_at >= now() - interval '1 hour' and portal_attempts.fails + 1 >= 5
-        then now() + interval '15 minutes'
-      else null
-    end,
-    last_at = now();
-  return portal_locked(p_key);
-end;
-$$;
-
--- این دو تابع فقط داخل پورتال‌ها کار می‌کنند؛ از بیرون قابل فراخوانی نیستند
-revoke execute on function portal_locked(text) from public, anon, authenticated;
-revoke execute on function portal_fail(text) from public, anon, authenticated;
+-- فقط سرور این دو تابع را صدا بزند؛ وگرنه کاربر می‌توانست قفل را خودش باز کند
+revoke all on function portal_is_locked(text) from public, anon, authenticated;
+revoke all on function portal_note(text, boolean) from public, anon, authenticated;
 
 -- ============================================================
--- ۱) پورتال هنرجو
---    ورودی: p_un = نام کاربری (شمارهٔ موبایل)، p_pin = رمز
---    خروجی: ok + نام + کلاس‌ها + وضعیت شهریه + حضور و غیاب (فقط هنرجو خودش)
+-- ۳) پورتال هنرجو
+--    خروجی: name, group, fee, discount, start,
+--           classes[ id, name, subject, teacher, days, times, start, end, active ],
+--           pays[ month, amount, date, method ],
+--           att[ date, cls, status ]   (فقط جلساتی که وضعیت ثبت‌شده دارند)
 -- ============================================================
 create or replace function student_portal(p_un text, p_pin text)
 returns jsonb
@@ -89,56 +91,51 @@ declare
   classes jsonb;
   pays jsonb;
   att jsonb;
-  akey text;
-  msg text;
+  k text := 's:' || coalesce(p_un, '');
+  mins int;
 begin
-  p_un  := trim(coalesce(p_un, ''));
-  p_pin := trim(coalesce(p_pin, ''));
-  if p_un = '' or p_pin = '' then
-    return jsonb_build_object('ok', false, 'err', 'نام کاربری و رمز را وارد کنید');
-  end if;
-  akey := 's:' || p_un;
-
-  -- قفل بودن (حتی با رمز درست هم تا پایان قفل وارد نمی‌شود)
-  msg := portal_locked(akey);
-  if msg is not null then
-    return jsonb_build_object('ok', false, 'locked', true, 'err', msg);
+  mins := portal_is_locked(k);
+  if mins > 0 then
+    return jsonb_build_object('ok', false, 'err',
+      'به‌دلیل ۵ تلاش اشتباه، ورود قفل است؛ ' || mins || ' دقیقهٔ دیگر دوباره تلاش کنید.');
   end if;
 
-  -- هنرجو = نام کاربری + رمز (رمزها یکتا هستند، پس دو هنرجو با یک شماره از هم جدا می‌شوند)
+  -- نام کاربری می‌تواند بین بچه‌های یک خانواده مشترک باشد؛
+  -- رمز یکتاست، پس هر دو را با هم مقایسه می‌کنیم
   select data into s from docs
-   where kind = 's'
-     and data->>'un' = p_un
-     and length(coalesce(data->>'pin', '')) >= 4
-     and data->>'pin' = p_pin
+   where kind = 's' and data->>'un' = p_un and data->>'pin' = p_pin
    limit 1;
-  if s is null then
-    -- فقط برای نام‌کاربری‌های واقعی تلاش اشتباه شمرده می‌شود
-    if exists (select 1 from docs where kind = 's' and data->>'un' = p_un) then
-      msg := portal_fail(akey);
-      if msg is not null then
-        return jsonb_build_object('ok', false, 'locked', true, 'err', msg);
-      end if;
-    end if;
-    return jsonb_build_object('ok', false, 'err', 'نام کاربری یا رمز درست نیست');
+
+  if s is null or p_pin !~ '^[0-9]{6}$' then
+    perform portal_note(k, false);
+    return jsonb_build_object('ok', false, 'err', 'نام کاربری یا رمز اشتباه است.');
   end if;
-  delete from portal_attempts where k = akey;
+
+  perform portal_note(k, true);
   s_id := s->>'id';
 
-  -- کلاس‌هایی که این هنرجو در آن‌هاست
-  select coalesce(jsonb_agg(jsonb_build_object(
-    'id',    c.data->>'id',
-    'name',  c.data->>'name',
-    'subject', c.data->>'subject',
-    'teacher', (select string_agg(t.data->>'name', '، ') from docs t where t.kind = 't' and (jsonb_exists(c.data->'teachers', t.data->>'id') or t.data->>'id' = c.data->>'teacher')),
-    'days',  c.data->'days',
-    'times', c.data->'times',
-    'start', c.data->>'start',
-    'end',   c.data->>'end',
-    'active', c.data->>'active'
-  )), '[]'::jsonb) into classes
-  from docs c
-  where c.kind = 'c' and jsonb_exists(c.data->'students', s_id);
+  -- کلاس‌های این هنرجو؛ استاد = نام همهٔ استادهای همان کلاس
+  select coalesce(jsonb_agg(q.x order by q.x->>'name'), '[]'::jsonb) into classes
+  from (
+    select jsonb_build_object(
+      'id',      c.data->>'id',
+      'name',    coalesce(c.data->>'name', c.data->>'subject', '-'),
+      'subject', coalesce(c.data->>'subject', c.data->>'name', ''),
+      'teacher', coalesce((
+        select string_agg(t.data->>'name', '، ' order by t.data->>'name')
+        from docs t
+        where t.kind = 't'
+          and (jsonb_exists(c.data->'teachers', t.data->>'id') or t.data->>'id' = c.data->>'teacher')
+      ), '-'),
+      'days',    coalesce(c.data->'days', '[]'::jsonb),
+      'times',   coalesce(c.data->'times', '{}'::jsonb),
+      'start',   c.data->>'start',
+      'end',     c.data->>'end',
+      'active',  coalesce(c.data->'active', 'true'::jsonb)
+    ) as x
+    from docs c
+    where c.kind = 'c' and jsonb_exists(c.data->'students', s_id)
+  ) q;
 
   -- پرداخت‌های این هنرجو
   select coalesce(jsonb_agg(jsonb_build_object(
@@ -150,34 +147,43 @@ begin
   from docs p
   where p.kind = 'p' and p.data->>'sid' = s_id;
 
-  -- حضور و غیاب این هنرجو
-  select coalesce(jsonb_agg(jsonb_build_object(
-    'date',   a.data->>'date',
-    'cls',    (select cc.data->>'name' from docs cc where cc.kind='c' and cc.data->>'id' = a.data->>'cid'),
-    'status', a.data->'r'->>s_id
-  )), '[]'::jsonb) into att
-  from docs a
-  where a.kind = 'a' and jsonb_exists(a.data->'r', s_id);
+  -- حضور و غیاب این هنرجو (جدیدترین‌ها اول)
+  select coalesce(jsonb_agg(q.x order by q.x->>'date' desc), '[]'::jsonb) into att
+  from (
+    select jsonb_build_object(
+      'date',   a.data->>'date',
+      'cid',    a.data->>'cid',
+      'cls',    (select cc.data->>'name' from docs cc where cc.kind = 'c' and cc.data->>'id' = a.data->>'cid'),
+      'status', a.data->'r'->>s_id
+    ) as x
+    from docs a
+    where a.kind = 'a'
+      and jsonb_exists(a.data->'r', s_id)
+      and coalesce(a.data->'r'->>s_id, '') <> ''
+    order by a.data->>'date' desc
+    limit 200
+  ) q;
 
   return jsonb_build_object(
-    'ok',    true,
-    'name',  (s->>'first') || ' ' || coalesce(s->>'last', ''),
-    'group', s->>'group',
-    'phone', s->>'phone',
-    'fee',   s->>'fee',
+    'ok',       true,
+    'name',     trim((s->>'first') || ' ' || coalesce(s->>'last', '')),
+    'group',    s->>'group',
+    'fee',      s->>'fee',
     'discount', s->>'discount',
-    'start', s->>'start',
-    'classes', classes,
-    'pays',  pays,
-    'att',   att
+    'start',    s->>'start',
+    'classes',  classes,
+    'pays',     pays,
+    'att',      att
   );
 end;
 $$;
 
 -- ============================================================
--- ۲) پورتال استاد
---    ورودی: p_un = نام کاربری (شمارهٔ موبایل)، p_pin = رمز
---    خروجی: ok + نام + کلاس‌های استاد + هنرجویان هر کلاس
+-- ۴) پورتال استاد
+--    خروجی: name, role,
+--           classes[ id, name, subject, days, times, start, end, active,
+--                    students[ id, name, group ] ],
+--           att[ date, cid, r ]   (r = { شناسهٔ هنرجو: 'p'|'a'|'l'|'e' } ، جدیدترین‌ها اول)
 -- ============================================================
 create or replace function teacher_portal(p_un text, p_pin text)
 returns jsonb
@@ -189,93 +195,92 @@ declare
   t jsonb;
   t_id text;
   classes jsonb;
-  akey text;
-  msg text;
+  att jsonb;
+  k text := 't:' || coalesce(p_un, '');
+  mins int;
 begin
-  p_un  := trim(coalesce(p_un, ''));
-  p_pin := trim(coalesce(p_pin, ''));
-  if p_un = '' or p_pin = '' then
-    return jsonb_build_object('ok', false, 'err', 'نام کاربری و رمز را وارد کنید');
-  end if;
-  akey := 't:' || p_un;
-
-  msg := portal_locked(akey);
-  if msg is not null then
-    return jsonb_build_object('ok', false, 'locked', true, 'err', msg);
+  mins := portal_is_locked(k);
+  if mins > 0 then
+    return jsonb_build_object('ok', false, 'err',
+      'به‌دلیل ۵ تلاش اشتباه، ورود قفل است؛ ' || mins || ' دقیقهٔ دیگر دوباره تلاش کنید.');
   end if;
 
   select data into t from docs
-   where kind = 't'
-     and data->>'un' = p_un
-     and length(coalesce(data->>'pin', '')) >= 4
-     and data->>'pin' = p_pin
+   where kind = 't' and data->>'un' = p_un and data->>'pin' = p_pin
    limit 1;
-  if t is null then
-    if exists (select 1 from docs where kind = 't' and data->>'un' = p_un) then
-      msg := portal_fail(akey);
-      if msg is not null then
-        return jsonb_build_object('ok', false, 'locked', true, 'err', msg);
-      end if;
-    end if;
-    return jsonb_build_object('ok', false, 'err', 'نام کاربری یا رمز درست نیست');
+
+  if t is null or p_pin !~ '^[0-9]{6}$' then
+    perform portal_note(k, false);
+    return jsonb_build_object('ok', false, 'err', 'نام کاربری یا رمز اشتباه است.');
   end if;
-  delete from portal_attempts where k = akey;
+
+  perform portal_note(k, true);
   t_id := t->>'id';
 
-  -- کلاس‌های این استاد + هنرجویان هر کلاس
-  select coalesce(jsonb_agg(jsonb_build_object(
-    'id',    c.data->>'id',
-    'name',  c.data->>'name',
-    'subject', c.data->>'subject',
-    'days',  c.data->'days',
-    'times', c.data->'times',
-    'start', c.data->>'start',
-    'end',   c.data->>'end',
-    'active', c.data->>'active',
-    'nteach', case when jsonb_typeof(c.data->'teachers') = 'array' then jsonb_array_length(c.data->'teachers') else 1 end,
-    -- حضور و غیاب دیروز تا فردا (برای نمایش وضعیت امروز) و جلسه‌های لغوشده
-    'marks', coalesce((
-      select jsonb_object_agg(a.data->>'date', a.data->'r')
-        from docs a
-       where a.kind = 'a' and a.data->>'cid' = c.data->>'id'
-         and a.data->>'date' between to_char(current_date - 1, 'YYYY-MM-DD') and to_char(current_date + 1, 'YYYY-MM-DD')
-    ), '{}'::jsonb),
-    'cancel', coalesce((
-      select jsonb_agg(x.data->>'date')
-        from docs x
-       where x.kind = 'x' and x.data->>'cid' = c.data->>'id'
-         and x.data->>'date' between to_char(current_date - 1, 'YYYY-MM-DD') and to_char(current_date + 1, 'YYYY-MM-DD')
-    ), '[]'::jsonb),
-    'students', coalesce((
-      select jsonb_agg(jsonb_build_object(
-        'id',    ss.data->>'id',
-        'name',  (ss.data->>'first') || ' ' || coalesce(ss.data->>'last',''),
-        'group', ss.data->>'group',
-        'phone', ss.data->>'phone'
-      ))
-      from jsonb_array_elements_text(c.data->'students') as sid
-      left join docs ss on ss.kind = 's' and ss.data->>'id' = sid
-    ), '[]'::jsonb)
-  )), '[]'::jsonb) into classes
-  from docs c
-  where c.kind = 'c' and (jsonb_exists(c.data->'teachers', t_id) or c.data->>'teacher' = t_id);
+  -- کلاس‌های این استاد + هنرجوهای هر کلاس
+  select coalesce(jsonb_agg(q.x order by q.x->>'name'), '[]'::jsonb) into classes
+  from (
+    select jsonb_build_object(
+      'id',      c.data->>'id',
+      'name',    coalesce(c.data->>'name', c.data->>'subject', '-'),
+      'subject', coalesce(c.data->>'subject', c.data->>'name', ''),
+      'days',    coalesce(c.data->'days', '[]'::jsonb),
+      'times',   coalesce(c.data->'times', '{}'::jsonb),
+      'start',   c.data->>'start',
+      'end',     c.data->>'end',
+      'active',  coalesce(c.data->'active', 'true'::jsonb),
+      'students', coalesce((
+        select jsonb_agg(jsonb_build_object(
+                 'id',    ss.data->>'id',
+                 'name',  trim((ss.data->>'first') || ' ' || coalesce(ss.data->>'last', '')),
+                 'group', ss.data->>'group'
+               ) order by ss.data->>'first', ss.data->>'last')
+        from jsonb_array_elements_text(coalesce(c.data->'students', '[]'::jsonb)) as e(sid)
+        join docs ss on ss.kind = 's' and ss.data->>'id' = e.sid
+      ), '[]'::jsonb)
+    ) as x
+    from docs c
+    where c.kind = 'c'
+      and (jsonb_exists(c.data->'teachers', t_id) or c.data->>'teacher' = t_id)
+  ) q;
+
+  -- حضور و غیاب کلاس‌های این استاد (۵۰۰ جلسهٔ اخیر)
+  select coalesce(jsonb_agg(q.x order by q.x->>'date' desc), '[]'::jsonb) into att
+  from (
+    select jsonb_build_object(
+      'date', a.data->>'date',
+      'cid',  a.data->>'cid',
+      'r',    coalesce(a.data->'r', '{}'::jsonb)
+    ) as x
+    from docs a
+    where a.kind = 'a'
+      and a.data->>'cid' in (
+        select c.data->>'id' from docs c
+        where c.kind = 'c'
+          and (jsonb_exists(c.data->'teachers', t_id) or c.data->>'teacher' = t_id)
+      )
+    order by a.data->>'date' desc
+    limit 500
+  ) q;
 
   return jsonb_build_object(
-    'ok',    true,
-    'name',  t->>'name',
-    'role',  t->>'role',
-    'share', t->>'share',
-    'classes', classes
+    'ok',      true,
+    'name',    t->>'name',
+    'role',    t->>'role',
+    'classes', classes,
+    'att',     att
   );
 end;
 $$;
 
 -- ============================================================
--- ۳) ثبت حضور و غیاب توسط استاد (فقط کلاس‌های خودش، فقط روزِ برگزاری، فقط امروز)
---    p_status: p = حاضر، a = غایب، l = تأخیر، خالی = پاک کردن
---    کلاس‌هایی که فقط استاد مشارکتی (۵۰-۵۰) دارند حضور و غیاب ندارند.
+-- ۵) ثبت حضور و غیاب توسط استاد
+--    p_r = { شناسهٔ هنرجو: 'p'|'a'|'l'|'e'|'' }   ('' یعنی پاک‌کردن)
+--    فقط هنرجوهای همان کلاس ذخیره می‌شوند؛ بقیهٔ کلیدها بی‌صدا کنار گذاشته می‌شوند.
 -- ============================================================
-create or replace function teacher_mark(p_un text, p_pin text, p_date text, p_cid text, p_sid text, p_status text)
+create or replace function teacher_set_attendance(
+  p_un text, p_pin text, p_cid text, p_date text, p_r jsonb
+)
 returns jsonb
 language plpgsql
 security definer
@@ -284,97 +289,82 @@ as $$
 declare
   t jsonb;
   t_id text;
-  c jsonb;
+  cls jsonb;
   cur jsonb;
-  r jsonb;
-  d date;
-  aid text;
-  akey text;
-  msg text;
-  nteach int;
+  new_r jsonb;
+  rec record;
+  row_id text;
+  k text := 't:' || coalesce(p_un, '');
+  mins int;
 begin
-  p_un     := trim(coalesce(p_un, ''));
-  p_pin    := trim(coalesce(p_pin, ''));
-  p_status := coalesce(p_status, '');
-  if p_un = '' or p_pin = '' then
-    return jsonb_build_object('ok', false, 'err', 'نام کاربری و رمز را وارد کنید');
-  end if;
-  akey := 't:' || p_un;
-
-  msg := portal_locked(akey);
-  if msg is not null then
-    return jsonb_build_object('ok', false, 'locked', true, 'err', msg);
+  mins := portal_is_locked(k);
+  if mins > 0 then
+    return jsonb_build_object('ok', false, 'err',
+      'به‌دلیل ۵ تلاش اشتباه، ورود قفل است؛ ' || mins || ' دقیقهٔ دیگر دوباره تلاش کنید.');
   end if;
 
   select data into t from docs
-   where kind = 't'
-     and data->>'un' = p_un
-     and length(coalesce(data->>'pin', '')) >= 4
-     and data->>'pin' = p_pin
+   where kind = 't' and data->>'un' = p_un and data->>'pin' = p_pin
    limit 1;
-  if t is null then
-    if exists (select 1 from docs where kind = 't' and data->>'un' = p_un) then
-      msg := portal_fail(akey);
-      if msg is not null then
-        return jsonb_build_object('ok', false, 'locked', true, 'err', msg);
-      end if;
-    end if;
-    return jsonb_build_object('ok', false, 'err', 'نام کاربری یا رمز درست نیست');
+
+  if t is null or p_pin !~ '^[0-9]{6}$' then
+    perform portal_note(k, false);
+    return jsonb_build_object('ok', false, 'err', 'نام کاربری یا رمز اشتباه است.');
   end if;
+
+  perform portal_note(k, true);
   t_id := t->>'id';
 
-  if p_status not in ('p', 'a', 'l', '') then
-    return jsonb_build_object('ok', false, 'err', 'وضعیت نامعتبر است');
-  end if;
-  if coalesce(p_date, '') !~ '^\d{4}-\d{2}-\d{2}$' then
-    return jsonb_build_object('ok', false, 'err', 'تاریخ نامعتبر است');
-  end if;
-  d := p_date::date;
-  -- یک روز اختلاف برای تفاوت ساعت سرور با ایران مجاز است
-  if d < current_date - 1 or d > current_date + 1 then
-    return jsonb_build_object('ok', false, 'err', 'فقط حضور و غیاب امروز قابل ثبت است');
+  if p_date is null or p_date !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' then
+    return jsonb_build_object('ok', false, 'err', 'تاریخ جلسه نامعتبر است.');
   end if;
 
-  select data into c from docs
+  if p_r is null or jsonb_typeof(p_r) <> 'object' then
+    return jsonb_build_object('ok', false, 'err', 'اطلاعات حضور و غیاب نامعتبر است.');
+  end if;
+
+  -- کلاس باید متعلق به همین استاد باشد
+  select data into cls from docs
    where kind = 'c' and data->>'id' = p_cid
      and (jsonb_exists(data->'teachers', t_id) or data->>'teacher' = t_id)
    limit 1;
-  if c is null then
-    return jsonb_build_object('ok', false, 'err', 'این کلاس برای شما نیست');
-  end if;
-  nteach := case when jsonb_typeof(c->'teachers') = 'array' then jsonb_array_length(c->'teachers') else 1 end;
-  if t->>'share' = '5' and nteach = 1 then
-    return jsonb_build_object('ok', false, 'err', 'برای کلاس‌های مشارکتی حضور و غیاب ثبت نمی‌شود');
-  end if;
-  if not (c->'days' @> to_jsonb(extract(dow from d)::int)) then
-    return jsonb_build_object('ok', false, 'err', 'این کلاس در این روز برگزار نمی‌شود');
-  end if;
-  if not jsonb_exists(c->'students', p_sid) then
-    return jsonb_build_object('ok', false, 'err', 'این هنرجو در این کلاس نیست');
-  end if;
-  if exists (select 1 from docs where id = 'x:' || p_date || '_' || p_cid) then
-    return jsonb_build_object('ok', false, 'err', 'این جلسه لغو شده است');
+
+  if cls is null then
+    return jsonb_build_object('ok', false, 'err', 'این کلاس برای شما ثبت نشده است.');
   end if;
 
-  aid := 'a:' || p_date || '_' || p_cid;
-  select data into cur from docs where id = aid;
-  r := coalesce(cur->'r', '{}'::jsonb);
-  if p_status = '' then
-    r := r - p_sid;
-  else
-    r := r || jsonb_build_object(p_sid, p_status);
-  end if;
+  row_id := 'a:' || p_date || '_' || p_cid;
+  select data->'r' into cur from docs where id = row_id;
+  new_r := coalesce(cur, '{}'::jsonb);
 
-  insert into docs(id, kind, data, updated_at)
-  values (aid, 'a', jsonb_build_object('date', p_date, 'cid', p_cid, 'r', r), now())
-  on conflict (id) do update set data = excluded.data, updated_at = now();
+  for rec in
+    select key as sid, coalesce(value, '') as v from jsonb_each_text(p_r)
+  loop
+    continue when not jsonb_exists(coalesce(cls->'students', '[]'::jsonb), rec.sid);
 
-  delete from portal_attempts where k = akey;
-  return jsonb_build_object('ok', true);
+    if rec.v not in ('p', 'a', 'l', 'e', '') then
+      return jsonb_build_object('ok', false, 'err', 'وضعیت حضور نامعتبر است.');
+    end if;
+
+    if rec.v = '' then
+      new_r := new_r - rec.sid;
+    else
+      new_r := new_r || jsonb_build_object(rec.sid, rec.v);
+    end if;
+  end loop;
+
+  insert into docs (id, kind, data, updated_at)
+  values (row_id, 'a', jsonb_build_object('date', p_date, 'cid', p_cid, 'r', new_r), now())
+  on conflict (id) do update
+     set data = excluded.data, updated_at = now();
+
+  return jsonb_build_object('ok', true, 'r', new_r);
 end;
 $$;
 
--- اجازه‌ی فراخوانی بدون احراز هویت (هنرجو/استاد session ندارند)
+-- ============================================================
+-- ۶) دسترسی: ورود بدون session، فقط از طریق این توابع
+-- ============================================================
 grant execute on function student_portal(text, text) to anon, authenticated;
 grant execute on function teacher_portal(text, text) to anon, authenticated;
-grant execute on function teacher_mark(text, text, text, text, text, text) to anon, authenticated;
+grant execute on function teacher_set_attendance(text, text, text, text, jsonb) to anon, authenticated;
