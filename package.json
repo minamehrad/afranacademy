@@ -1,0 +1,9 @@
+{
+  "name": "afran-manager",
+  "private": true,
+  "description": "AFRAN MANAGER — تست‌های موتور مالی و همگام‌سازی (بدون وابستگی)",
+  "scripts": {
+    "test": "node --test tests/finance.test.js tests/sync.test.js",
+    "test:e2e": "node tests/e2e/smoke.js"
+  }
+}
